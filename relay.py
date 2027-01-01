@@ -1,10 +1,28 @@
-import base64, gzip, json, os, sys, time
+import base64, gzip, json, os, re, sys, time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
 
 STATE_FILE = Path("state.json")
 MAX_LEN = 3500
+IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+
+EMOJI_RE = re.compile(
+    "["
+    "\U0001F600-\U0001F64F"
+    "\U0001F300-\U0001F5FF"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F1E0-\U0001F1FF"
+    "\U00002700-\U000027BF"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA00-\U0001FAFF"
+    "\U00002600-\U000026FF"
+    "\U0000200D"
+    "\U0000FE0F"
+    "]+",
+    flags=re.UNICODE,
+)
 
 def load_state():
     if STATE_FILE.exists():
@@ -16,6 +34,23 @@ def save_state(state):
 
 def norm(s):
     return s.replace("ي", "ی").replace("ك", "ک").strip()
+
+def clean_text(el):
+    for br in el.find_all("br"):
+        br.replace_with("\n")
+    raw = el.get_text("", strip=False)
+    raw = EMOJI_RE.sub("", raw)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+    text = "\n".join(lines)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text
+
+def format_time(node):
+    t = node.select_one("time[datetime]")
+    if not t:
+        return datetime.now(IRAN_TZ).strftime("%H:%M (%Y/%m/%d)")
+    dt = datetime.fromisoformat(t["datetime"].replace("Z", "+00:00")).astimezone(IRAN_TZ)
+    return dt.strftime("%H:%M (%Y/%m/%d)")
 
 def fetch_new_messages(channel, last_id):
     url = f"https://t.me/s/{channel}"
@@ -31,9 +66,12 @@ def fetch_new_messages(channel, last_id):
         txt_el = node.select_one("div.tgme_widget_message_text")
         if not txt_el:
             continue
-        text = txt_el.get_text("\n", strip=True)
-        if text:
-            items.append((msg_id, f"@{channel}:\n{text[:MAX_LEN]}"))
+        text = clean_text(txt_el)
+        if not text:
+            continue
+        stamp = format_time(node)
+        formatted = f"{text[:MAX_LEN]}\n\n— @{channel} | ساعت {stamp}"
+        items.append((msg_id, formatted))
     items.sort(key=lambda x: x[0])
     if last_id is None:
         return ([], items[-1][0]) if items else ([], None)
@@ -41,7 +79,7 @@ def fetch_new_messages(channel, last_id):
     new_last = items[-1][0] if items else last_id
     return new_items, new_last
 
-def send_to_bale(messages, session_json, target):
+def send_grouped_to_bale(grouped, session_json):
     from playwright.sync_api import sync_playwright
     Path("bale_session.json").write_text(session_json, encoding="utf-8")
     with sync_playwright() as p:
@@ -51,50 +89,65 @@ def send_to_bale(messages, session_json, target):
         page.goto("https://web.bale.ai/", wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(10000)
 
-        body = page.inner_text("body")
-        print("PAGE_URL:", page.url)
-        print("PAGE_TITLE:", page.title())
-        print("BODY_LEN:", len(body))
-        print("TARGET_IN_BODY:", norm(target) in norm(body))
+        for target, messages in grouped.items():
+            item = page.get_by_text(target, exact=False).first
+            if item.count() == 0:
+                item = page.get_by_text(norm(target), exact=False).first
+            item.wait_for(state="visible", timeout=25000)
+            item.click()
+            page.wait_for_timeout(2000)
 
-        item = page.get_by_text(target, exact=False).first
-        if item.count() == 0:
-            item = page.get_by_text(norm(target), exact=False).first
-        item.wait_for(state="visible", timeout=25000)
-        item.click()
-        page.wait_for_timeout(2000)
-
-        box = page.locator('[contenteditable="true"], textarea').last
-        box.wait_for(state="visible", timeout=25000)
-        for msg in messages:
-            box.click()
-            box.fill(msg)
-            page.keyboard.press("Enter")
-            time.sleep(1.5)
+            box = page.locator('[contenteditable="true"], textarea').last
+            box.wait_for(state="visible", timeout=25000)
+            for msg in messages:
+                box.click()
+                box.fill(msg)
+                page.keyboard.press("Enter")
+                time.sleep(1.5)
         b.close()
 
+def parse_channels(raw, default_target):
+    pairs = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            ch, target = part.split(":", 1)
+            pairs.append((ch.strip().lstrip("@"), target.strip() or default_target))
+        else:
+            pairs.append((part.lstrip("@"), default_target))
+    return pairs
+
 def main():
-    channels = [c.strip().lstrip("@") for c in os.environ.get("TG_CHANNELS", "").split(",") if c.strip()]
     raw_b64 = (os.environ.get("BALE_SESSION_1", "") + os.environ.get("BALE_SESSION_2", "")).strip()
     session_json = gzip.decompress(base64.b64decode(raw_b64)).decode("utf-8") if raw_b64 else ""
-    target = os.environ.get("BALE_CHAT_URL", "").strip()
-    if not channels or not session_json or not target:
+    default_target = os.environ.get("BALE_CHAT_URL", "").strip()
+    pairs = parse_channels(os.environ.get("TG_CHANNELS", ""), default_target)
+    if not pairs or not session_json:
         print("Missing secrets", file=sys.stderr)
         sys.exit(1)
 
     state = load_state()
-    to_send = []
+    grouped = {}
     changed = False
-    for ch in channels:
+    total = 0
+
+    for ch, target in pairs:
+        if not target:
+            print(f"Skipping {ch}: no target chat", file=sys.stderr)
+            continue
         msgs, new_last = fetch_new_messages(ch, state.get(ch))
         if new_last is not None and new_last != state.get(ch):
             state[ch] = new_last
             changed = True
-        to_send.extend(msgs)
+        if msgs:
+            grouped.setdefault(target, []).extend(msgs)
+            total += len(msgs)
 
-    if to_send:
-        send_to_bale(to_send, session_json, target)
-        print(f"Sent {len(to_send)} message(s).")
+    if grouped:
+        send_grouped_to_bale(grouped, session_json)
+        print(f"Sent {total} message(s) to {len(grouped)} chat(s).")
     else:
         print("No new messages.")
 
