@@ -79,32 +79,71 @@ def fetch_new_messages(channel, last_id):
     new_last = items[-1][0] if items else last_id
     return new_items, new_last
 
+def open_bale_chat(page, target):
+    nt = norm(target)
+    for cand in (target, nt):
+        item = page.get_by_text(cand, exact=False).first
+        if item.count() > 0:
+            try:
+                item.wait_for(state="visible", timeout=5000)
+                item.click()
+                page.wait_for_timeout(1500)
+                return True
+            except Exception:
+                pass
+    # Fallback: search box in Bale Web
+    search = page.locator('input[placeholder*="جست"], input[placeholder*="Search"], input[type="search"], input[type="text"]').first
+    if search.count() > 0:
+        try:
+            search.click()
+            search.fill(nt)
+            page.wait_for_timeout(2000)
+            item = page.get_by_text(nt, exact=False).last
+            item.wait_for(state="visible", timeout=8000)
+            item.click()
+            page.wait_for_timeout(1500)
+            return True
+        except Exception:
+            pass
+    return False
+
 def send_grouped_to_bale(grouped, session_json):
     from playwright.sync_api import sync_playwright
     Path("bale_session.json").write_text(session_json, encoding="utf-8")
+    sent_total = 0
+    failed = []
     with sync_playwright() as p:
         b = p.chromium.launch(headless=True)
         ctx = b.new_context(storage_state="bale_session.json", viewport={"width": 1280, "height": 900})
         page = ctx.new_page()
         page.goto("https://web.bale.ai/", wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(10000)
+        print("PAGE_URL:", page.url)
+
+        if "/login" in page.url:
+            b.close()
+            raise RuntimeError("Bale session expired (redirected to /login)")
 
         for target, messages in grouped.items():
-            item = page.get_by_text(target, exact=False).first
-            if item.count() == 0:
-                item = page.get_by_text(norm(target), exact=False).first
-            item.wait_for(state="visible", timeout=25000)
-            item.click()
-            page.wait_for_timeout(2000)
-
-            box = page.locator('[contenteditable="true"], textarea').last
-            box.wait_for(state="visible", timeout=25000)
-            for msg in messages:
-                box.click()
-                box.fill(msg)
-                page.keyboard.press("Enter")
-                time.sleep(1.5)
+            try:
+                if not open_bale_chat(page, target):
+                    print(f"NOT_FOUND: {target}")
+                    failed.append(target)
+                    continue
+                box = page.locator('[contenteditable="true"], textarea').last
+                box.wait_for(state="visible", timeout=15000)
+                for msg in messages:
+                    box.click()
+                    box.fill(msg)
+                    page.keyboard.press("Enter")
+                    time.sleep(1.5)
+                    sent_total += 1
+                print(f"OK: {target} ({len(messages)} msg)")
+            except Exception as e:
+                print(f"ERR: {target} -> {e}")
+                failed.append(target)
         b.close()
+    print(f"SUMMARY: sent={sent_total}, failed={failed}")
 
 def parse_channels(raw, default_target):
     pairs = []
@@ -131,7 +170,6 @@ def main():
     state = load_state()
     grouped = {}
     changed = False
-    total = 0
 
     for ch, target in pairs:
         if not target:
@@ -143,11 +181,9 @@ def main():
             changed = True
         if msgs:
             grouped.setdefault(target, []).extend(msgs)
-            total += len(msgs)
 
     if grouped:
         send_grouped_to_bale(grouped, session_json)
-        print(f"Sent {total} message(s) to {len(grouped)} chat(s).")
     else:
         print("No new messages.")
 
