@@ -1,4 +1,4 @@
-import json, os, sys, time
+import base64, gzip, json, os, sys, time
 from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
@@ -55,7 +55,6 @@ def send_to_bale(messages, session_json, target):
         print("PAGE_URL:", page.url)
         print("PAGE_TITLE:", page.title())
         print("BODY_LEN:", len(body))
-        print("LOOKS_LOGGED_OUT:", any(w in body for w in ["ورود به بله", "شماره تلفن", "Enter your phone", "ورود با"]))
         print("TARGET_IN_BODY:", norm(target) in norm(body))
 
         item = page.get_by_text(target, exact=False).first
@@ -63,7 +62,7 @@ def send_to_bale(messages, session_json, target):
             item = page.get_by_text(norm(target), exact=False).first
         item.wait_for(state="visible", timeout=25000)
         item.click()
-        page.wait_for_timeout(2500)
+        page.wait_for_timeout(2000)
 
         box = page.locator('[contenteditable="true"], textarea').last
         box.wait_for(state="visible", timeout=25000)
@@ -76,7 +75,8 @@ def send_to_bale(messages, session_json, target):
 
 def main():
     channels = [c.strip().lstrip("@") for c in os.environ.get("TG_CHANNELS", "").split(",") if c.strip()]
-    session_json = os.environ.get("BALE_SESSION", "")
+    raw_b64 = (os.environ.get("BALE_SESSION_1", "") + os.environ.get("BALE_SESSION_2", "")).strip()
+    session_json = gzip.decompress(base64.b64decode(raw_b64)).decode("utf-8") if raw_b64 else ""
     target = os.environ.get("BALE_CHAT_URL", "").strip()
     if not channels or not session_json or not target:
         print("Missing secrets", file=sys.stderr)
