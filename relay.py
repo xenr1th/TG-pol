@@ -88,6 +88,7 @@ def download_media(kind, url, tmp_dir, idx):
                         path.unlink(missing_ok=True)
                         return None
                     f.write(chunk)
+            print(f"MEDIA_DL_OK: {kind} ({size} bytes)")
             return str(path)
     except Exception as e:
         print(f"MEDIA_DL_ERR: {e}")
@@ -124,38 +125,44 @@ def fetch_new_messages(channel, last_id):
     new_last = items[-1][0] if items else last_id
     return new_items, new_last
 
-def wait_for_bale_ready(page, max_wait=35):
-    for _ in range(max_wait):
+def wait_for_bale_ready(page, max_wait=20):
+    page.wait_for_timeout(10000)
+    for i in range(max_wait):
         if "/login" in page.url:
             return False
         body_len = len(page.inner_text("body") or "")
-        if body_len > 400:
-            page.wait_for_timeout(2000)
+        if i == 0 or body_len > 600:
+            print(f"BODY_LEN[{i}]: {body_len}")
+        if body_len > 600:
             return True
         page.wait_for_timeout(1000)
     return True
 
-def clear_search(page):
+def clear_search_if_needed(page):
     try:
         search = page.locator('input[placeholder*="جست"], input[placeholder*="Search"], input[type="search"]').first
         if search.count() > 0 and search.is_visible():
-            search.fill("")
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(500)
+            val = search.input_value()
+            if val:
+                search.fill("")
+                page.wait_for_timeout(800)
     except Exception:
         pass
 
 def open_bale_chat(page, target):
     nt = norm(target)
-    clear_search(page)
+    clear_search_if_needed(page)
     for cand in (target, nt):
-        item = page.get_by_text(cand, exact=False).first
-        if item.count() > 0:
+        loc = page.get_by_text(cand, exact=False)
+        cnt = loc.count()
+        for i in range(min(cnt, 5)):
+            el = loc.nth(i)
             try:
-                item.wait_for(state="visible", timeout=5000)
-                item.click()
-                page.wait_for_timeout(1500)
-                return True
+                if el.is_visible():
+                    el.click()
+                    page.wait_for_timeout(1500)
+                    print(f"FOUND_DIRECT: {target}")
+                    return True
             except Exception:
                 pass
     search = page.locator('input[placeholder*="جست"], input[placeholder*="Search"], input[type="search"], input[type="text"]').first
@@ -163,15 +170,33 @@ def open_bale_chat(page, target):
         try:
             search.click()
             search.fill(nt)
-            page.wait_for_timeout(2500)
-            item = page.get_by_text(nt, exact=False).last
-            item.wait_for(state="visible", timeout=8000)
-            item.click()
-            page.wait_for_timeout(1500)
-            return True
-        except Exception:
-            clear_search(page)
+            page.wait_for_timeout(3000)
+            loc = page.get_by_text(nt, exact=False)
+            for i in range(loc.count() - 1, -1, -1):
+                el = loc.nth(i)
+                if el.is_visible():
+                    el.click()
+                    page.wait_for_timeout(1500)
+                    print(f"FOUND_SEARCH: {target}")
+                    return True
+        except Exception as e:
+            print(f"SEARCH_ERR: {target} -> {e}")
+        clear_search_if_needed(page)
     return False
+
+def submit_composer(page, box):
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(1200)
+    try:
+        # If Enter didn't send (e.g., inside media caption modal), click send button
+        still_has_text = box.is_visible() and len((box.inner_text() if box.get_attribute("contenteditable") else box.input_value()) or "") > 0
+        if still_has_text:
+            btn = page.locator('button[type="submit"], button[aria-label*="ارسال"], button[aria-label*="Send"]').last
+            if btn.count() > 0 and btn.is_visible():
+                btn.click()
+                page.wait_for_timeout(1500)
+    except Exception:
+        pass
 
 def send_one(page, msg, tmp_dir, idx):
     text = msg["text"]
@@ -183,13 +208,13 @@ def send_one(page, msg, tmp_dir, idx):
         try:
             file_input = page.locator('input[type="file"]').first
             file_input.set_input_files(media_path)
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(3500)
             cap = page.locator('[contenteditable="true"], textarea').last
             cap.wait_for(state="visible", timeout=10000)
             cap.click()
             cap.fill(text)
-            page.keyboard.press("Enter")
-            page.wait_for_timeout(2500)
+            submit_composer(page, cap)
+            page.wait_for_timeout(2000)
             return
         except Exception as e:
             print(f"MEDIA_UPLOAD_FALLBACK: {e}")
@@ -198,8 +223,8 @@ def send_one(page, msg, tmp_dir, idx):
     box.wait_for(state="visible", timeout=15000)
     box.click()
     box.fill(text)
-    page.keyboard.press("Enter")
-    time.sleep(1.5)
+    submit_composer(page, box)
+    time.sleep(1.2)
 
 def send_grouped_to_bale(grouped, session_json):
     from playwright.sync_api import sync_playwright
@@ -213,7 +238,7 @@ def send_grouped_to_bale(grouped, session_json):
             ctx = b.new_context(storage_state="bale_session.json", viewport={"width": 1280, "height": 900})
             page = ctx.new_page()
             page.goto("https://web.bale.ai/", wait_until="domcontentloaded", timeout=60000)
-            ready = wait_for_bale_ready(page, 35)
+            ready = wait_for_bale_ready(page, 20)
             print("PAGE_URL:", page.url)
             if not ready or "/login" in page.url:
                 b.close()
