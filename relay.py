@@ -1,4 +1,4 @@
-import base64, gzip, json, os, re, sys, time
+import base64, gzip, json, os, re, sys, tempfile, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import requests
@@ -6,7 +6,9 @@ from bs4 import BeautifulSoup
 
 STATE_FILE = Path("state.json")
 MAX_LEN = 3500
+MAX_VIDEO_BYTES = 12 * 1024 * 1024
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 EMOJI_RE = re.compile(
     "["
@@ -52,9 +54,50 @@ def format_time(node):
     dt = datetime.fromisoformat(t["datetime"].replace("Z", "+00:00")).astimezone(IRAN_TZ)
     return dt.strftime("%H:%M (%Y/%m/%d)")
 
+def extract_media(node):
+    # Photo
+    photo_el = node.select_one("a.tgme_widget_message_photo_wrap")
+    if photo_el:
+        m = re.search(r"url\(['\"]?(.*?)['\"]?\)", photo_el.get("style", ""))
+        if m and m.group(1).startswith("http"):
+            return "photo", m.group(1)
+    # Video
+    vid_el = node.select_one("video[src]")
+    if vid_el and vid_el["src"].startswith("http"):
+        return "video", vid_el["src"]
+    if node.select_one(".tgme_widget_message_video_player"):
+        return "video_large", None
+    return None, None
+
+def download_media(kind, url, tmp_dir, idx):
+    if not url:
+        return None
+    try:
+        with requests.get(url, headers=HEADERS, stream=True, timeout=30) as r:
+            r.raise_for_status()
+            cl = r.headers.get("Content-Length")
+            if kind == "video" and cl and int(cl) > MAX_VIDEO_BYTES:
+                return None
+            ext = ".mp4" if kind == "video" else ".jpg"
+            path = Path(tmp_dir) / f"media_{idx}{ext}"
+            size = 0
+            with open(path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if kind == "video" and size > MAX_VIDEO_BYTES:
+                        path.unlink(missing_ok=True)
+                        return None
+                    f.write(chunk)
+            return str(path)
+    except Exception as e:
+        print(f"MEDIA_DL_ERR: {e}")
+        return None
+
 def fetch_new_messages(channel, last_id):
     url = f"https://t.me/s/{channel}"
-    r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+    r = requests.get(url, timeout=20, headers=HEADERS)
     r.raise_for_status()
     soup = BeautifulSoup(r.text, "html.parser")
     items = []
@@ -64,18 +107,22 @@ def fetch_new_messages(channel, last_id):
             continue
         msg_id = int(post.split("/")[-1])
         txt_el = node.select_one("div.tgme_widget_message_text")
-        if not txt_el:
-            continue
-        text = clean_text(txt_el)
-        if not text:
+        text = clean_text(txt_el) if txt_el else ""
+        kind, media_url = extract_media(node)
+        if not text and not kind:
             continue
         stamp = format_time(node)
-        formatted = f"{text[:MAX_LEN]}\n\n— @{channel} | ساعت {stamp}"
-        items.append((msg_id, formatted))
+        if kind == "video_large":
+            body = f"{text[:MAX_LEN]}\n[ویدیو - حجم بالا]" if text else "[ویدیو - حجم بالا]"
+        else:
+            body = text[:MAX_LEN]
+        footer = f"— @{channel} | ساعت {stamp}"
+        formatted = f"{body}\n\n{footer}" if body else footer
+        items.append((msg_id, {"text": formatted, "kind": kind, "url": media_url}))
     items.sort(key=lambda x: x[0])
     if last_id is None:
         return ([], items[-1][0]) if items else ([], None)
-    new_items = [t for mid, t in items if mid > last_id]
+    new_items = [payload for mid, payload in items if mid > last_id]
     new_last = items[-1][0] if items else last_id
     return new_items, new_last
 
@@ -91,7 +138,6 @@ def open_bale_chat(page, target):
                 return True
             except Exception:
                 pass
-    # Fallback: search box in Bale Web
     search = page.locator('input[placeholder*="جست"], input[placeholder*="Search"], input[type="search"], input[type="text"]').first
     if search.count() > 0:
         try:
@@ -107,42 +153,68 @@ def open_bale_chat(page, target):
             pass
     return False
 
+def send_one(page, msg, tmp_dir, idx):
+    text = msg["text"]
+    media_path = None
+    if msg["kind"] in ("photo", "video") and msg["url"]:
+        media_path = download_media(msg["kind"], msg["url"], tmp_dir, idx)
+
+    if media_path:
+        try:
+            file_input = page.locator('input[type="file"]').first
+            file_input.set_input_files(media_path)
+            page.wait_for_timeout(2500)
+            cap = page.locator('[contenteditable="true"], textarea').last
+            cap.wait_for(state="visible", timeout=10000)
+            cap.click()
+            cap.fill(text)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(2500)
+            return
+        except Exception as e:
+            print(f"MEDIA_UPLOAD_FALLBACK: {e}")
+
+    box = page.locator('[contenteditable="true"], textarea').last
+    box.wait_for(state="visible", timeout=15000)
+    box.click()
+    box.fill(text)
+    page.keyboard.press("Enter")
+    time.sleep(1.5)
+
 def send_grouped_to_bale(grouped, session_json):
     from playwright.sync_api import sync_playwright
     Path("bale_session.json").write_text(session_json, encoding="utf-8")
     sent_total = 0
     failed = []
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True)
-        ctx = b.new_context(storage_state="bale_session.json", viewport={"width": 1280, "height": 900})
-        page = ctx.new_page()
-        page.goto("https://web.bale.ai/", wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(10000)
-        print("PAGE_URL:", page.url)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        with sync_playwright() as p:
+            b = p.chromium.launch(headless=True)
+            ctx = b.new_context(storage_state="bale_session.json", viewport={"width": 1280, "height": 900})
+            page = ctx.new_page()
+            page.goto("https://web.bale.ai/", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(10000)
+            print("PAGE_URL:", page.url)
 
-        if "/login" in page.url:
-            b.close()
-            raise RuntimeError("Bale session expired (redirected to /login)")
+            if "/login" in page.url:
+                b.close()
+                raise RuntimeError("Bale session expired (redirected to /login)")
 
-        for target, messages in grouped.items():
-            try:
-                if not open_bale_chat(page, target):
-                    print(f"NOT_FOUND: {target}")
+            idx = 0
+            for target, messages in grouped.items():
+                try:
+                    if not open_bale_chat(page, target):
+                        print(f"NOT_FOUND: {target}")
+                        failed.append(target)
+                        continue
+                    for msg in messages:
+                        idx += 1
+                        send_one(page, msg, tmp_dir, idx)
+                        sent_total += 1
+                    print(f"OK: {target} ({len(messages)} msg)")
+                except Exception as e:
+                    print(f"ERR: {target} -> {e}")
                     failed.append(target)
-                    continue
-                box = page.locator('[contenteditable="true"], textarea').last
-                box.wait_for(state="visible", timeout=15000)
-                for msg in messages:
-                    box.click()
-                    box.fill(msg)
-                    page.keyboard.press("Enter")
-                    time.sleep(1.5)
-                    sent_total += 1
-                print(f"OK: {target} ({len(messages)} msg)")
-            except Exception as e:
-                print(f"ERR: {target} -> {e}")
-                failed.append(target)
-        b.close()
+            b.close()
     print(f"SUMMARY: sent={sent_total}, failed={failed}")
 
 def parse_channels(raw, default_target):
