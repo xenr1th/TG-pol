@@ -12,16 +12,14 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 EMOJI_RE = re.compile(
     "["
-    "\U0001F600-\U0001F64F"
-    "\U0001F300-\U0001F5FF"
-    "\U0001F680-\U0001F6FF"
-    "\U0001F1E0-\U0001F1FF"
-    "\U00002700-\U000027BF"
-    "\U0001F900-\U0001F9FF"
-    "\U0001FA00-\U0001FAFF"
-    "\U00002600-\U000026FF"
+    "\U0001F000-\U0001FAFF"
+    "\U00002300-\U000027BF"
+    "\U00002900-\U00002BFF"
     "\U0000200D"
-    "\U0000FE0F"
+    "\U0000FE0E-\U0000FE0F"
+    "\U0000200B"
+    "\U00002060"
+    "\u3030\u303D\u3297\u3299"
     "]+",
     flags=re.UNICODE,
 )
@@ -46,7 +44,11 @@ def clean_text(el):
         br.replace_with("\n")
     raw = el.get_text("", strip=False)
     raw = EMOJI_RE.sub("", raw)
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+    lines = []
+    for line in raw.splitlines():
+        line = re.sub(r"[ \t]+", " ", line).strip()
+        line = re.sub(r"^[~•▪︎▪]+", "", line).strip()
+        lines.append(line)
     text = "\n".join(lines)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return text
@@ -58,8 +60,7 @@ def format_time(node):
     dt = datetime.fromisoformat(t["datetime"].replace("Z", "+00:00")).astimezone(IRAN_TZ)
     return dt.strftime("%H:%M (%Y/%m/%d)")
 
-def extract_media(node):
-    # Document / file (e.g., .npvt)
+def extract_media(node, channel):
     doc_wrap = node.select_one(".tgme_widget_message_document_wrap")
     if doc_wrap:
         title_el = doc_wrap.select_one(".tgme_widget_message_document_title")
@@ -72,17 +73,15 @@ def extract_media(node):
             return "file", href, f"{fname} ({fsize})".strip(), fname
         return "file_nolink", None, f"{fname} ({fsize})".strip(), fname
 
-    # Photo
     photo_el = node.select_one("a.tgme_widget_message_photo_wrap")
     if photo_el:
         m = re.search(r"url\(['\"]?(.*?)['\"]?\)", photo_el.get("style", ""))
         if m and m.group(1).startswith("http"):
-            return "photo", m.group(1), "", "photo.jpg"
+            return "photo", m.group(1), "", f"{channel}.jpg"
 
-    # Video
     vid_el = node.select_one("video[src]")
     if vid_el and vid_el["src"].startswith("http"):
-        return "video", vid_el["src"], "", "video.mp4"
+        return "video", vid_el["src"], "", f"{channel}.mp4"
     if node.select_one(".tgme_widget_message_video_player"):
         return "video_large", None, "", ""
 
@@ -103,7 +102,7 @@ def download_media(kind, url, fname, tmp_dir, idx):
                 out_name += ".jpg"
             if kind == "video" and "." not in out_name:
                 out_name += ".mp4"
-            path = Path(tmp_dir) / f"{idx}_{out_name}"
+            path = Path(tmp_dir) / out_name
             size = 0
             with open(path, "wb") as f:
                 for chunk in r.iter_content(chunk_size=65536):
@@ -134,7 +133,7 @@ def fetch_new_messages(channel, last_id):
         msg_id = int(post.split("/")[-1])
         txt_el = node.select_one("div.tgme_widget_message_text")
         text = clean_text(txt_el) if txt_el else ""
-        kind, media_url, meta, fname = extract_media(node)
+        kind, media_url, meta, fname = extract_media(node, channel)
         if not text and not kind:
             continue
         stamp = format_time(node)
@@ -142,7 +141,7 @@ def fetch_new_messages(channel, last_id):
         if kind == "video_large":
             extra = "[ویدیو - حجم بالا]"
         elif kind == "file_nolink":
-            extra = f"[فایل: {meta} - در پیش‌نمایش وب تلگرام لینک دانلود نداشت]"
+            extra = f"[فایل: {meta} - نیاز به Telethon برای دانلود]"
         body_parts = [p for p in (text[:MAX_LEN], extra) if p]
         body = "\n".join(body_parts)
         footer = f"— @{channel} | ساعت {stamp}"
