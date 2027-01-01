@@ -15,7 +15,8 @@ jobs:
           python-version: "3.11"
       - run: pip install requests beautifulsoup4 playwright && playwright install chromium
       - env:
-          BALE_SESSION: ${{ secrets.BALE_SESSION }}
+          BALE_SESSION_1: ${{ secrets.BALE_SESSION_1 }}
+          BALE_SESSION_2: ${{ secrets.BALE_SESSION_2 }}
           BALE_CHAT_URL: ${{ secrets.BALE_CHAT_URL }}
           TG_CHANNELS: ${{ secrets.TG_CHANNELS }}
         run: python relay.py
