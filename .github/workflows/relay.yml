@@ -1,13 +1,17 @@
 name: TG to Bale Relay
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: tg-bale-relay
+  cancel-in-progress: false
 jobs:
   relay:
     runs-on: ubuntu-latest
+    timeout-minutes: 358
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,12 +23,18 @@ jobs:
           BALE_SESSION_2: ${{ secrets.BALE_SESSION_2 }}
           BALE_CHAT_URL: ${{ secrets.BALE_CHAT_URL }}
           TG_CHANNELS: ${{ secrets.TG_CHANNELS }}
-        run: python relay.py
-      - run: |
-          if [ -n "$(git status --porcelain state.json)" ]; then
-            git config user.name "relay-bot"
-            git config user.email "relay-bot@users.noreply.github.com"
-            git add state.json
-            git commit -m "update state"
-            git push
-          fi
+        run: |
+          git config user.name "relay-bot"
+          git config user.email "relay-bot@users.noreply.github.com"
+          END=$(( $(date +%s) + 21300 ))
+          while [ $(date +%s) -lt $END ]; do
+            echo "=== Check at $(date -u +%H:%M:%S) ==="
+            python relay.py || true
+            if [ -n "$(git status --porcelain state.json)" ]; then
+              git add state.json
+              git commit -m "update state"
+              git pull --rebase origin main || true
+              git push || true
+            fi
+            sleep 120
+          done
