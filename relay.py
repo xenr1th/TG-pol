@@ -14,6 +14,9 @@ def load_state():
 def save_state(state):
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
+def norm(s):
+    return s.replace("ي", "ی").replace("ك", "ک").strip()
+
 def fetch_new_messages(channel, last_id):
     url = f"https://t.me/s/{channel}"
     r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
@@ -43,18 +46,27 @@ def send_to_bale(messages, session_json, target):
     Path("bale_session.json").write_text(session_json, encoding="utf-8")
     with sync_playwright() as p:
         b = p.chromium.launch(headless=True)
-        ctx = b.new_context(storage_state="bale_session.json")
+        ctx = b.new_context(storage_state="bale_session.json", viewport={"width": 1280, "height": 900})
         page = ctx.new_page()
-        start_url = target if target.startswith("http") else "https://web.bale.ai/"
-        page.goto(start_url, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(5000)
-        if not target.startswith("http"):
-            item = page.get_by_text(target, exact=False).first
-            item.wait_for(state="visible", timeout=30000)
-            item.click()
-            page.wait_for_timeout(2000)
+        page.goto("https://web.bale.ai/", wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(10000)
+
+        body = page.inner_text("body")
+        print("PAGE_URL:", page.url)
+        print("PAGE_TITLE:", page.title())
+        print("BODY_LEN:", len(body))
+        print("LOOKS_LOGGED_OUT:", any(w in body for w in ["ورود به بله", "شماره تلفن", "Enter your phone", "ورود با"]))
+        print("TARGET_IN_BODY:", norm(target) in norm(body))
+
+        item = page.get_by_text(target, exact=False).first
+        if item.count() == 0:
+            item = page.get_by_text(norm(target), exact=False).first
+        item.wait_for(state="visible", timeout=25000)
+        item.click()
+        page.wait_for_timeout(2500)
+
         box = page.locator('[contenteditable="true"], textarea').last
-        box.wait_for(state="visible", timeout=30000)
+        box.wait_for(state="visible", timeout=25000)
         for msg in messages:
             box.click()
             box.fill(msg)
