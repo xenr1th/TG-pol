@@ -6,7 +6,7 @@ from bs4 import BeautifulSoup
 
 STATE_FILE = Path("state.json")
 MAX_LEN = 3500
-MAX_VIDEO_BYTES = 12 * 1024 * 1024
+MAX_FILE_BYTES = 15 * 1024 * 1024
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
@@ -37,6 +37,10 @@ def save_state(state):
 def norm(s):
     return s.replace("ي", "ی").replace("ك", "ک").strip()
 
+def safe_filename(name, fallback="file.bin"):
+    name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (name or "").strip())
+    return name[:120] if name else fallback
+
 def clean_text(el):
     for br in el.find_all("br"):
         br.replace_with("\n")
@@ -55,40 +59,63 @@ def format_time(node):
     return dt.strftime("%H:%M (%Y/%m/%d)")
 
 def extract_media(node):
+    # Document / file (e.g., .npvt)
+    doc_wrap = node.select_one(".tgme_widget_message_document_wrap")
+    if doc_wrap:
+        title_el = doc_wrap.select_one(".tgme_widget_message_document_title")
+        extra_el = doc_wrap.select_one(".tgme_widget_message_document_extra")
+        fname = title_el.get_text(strip=True) if title_el else "file.bin"
+        fsize = extra_el.get_text(strip=True) if extra_el else ""
+        link_el = doc_wrap.select_one("a[href]")
+        href = link_el.get("href", "") if link_el else ""
+        if href.startswith("http") and "t.me/" not in href:
+            return "file", href, f"{fname} ({fsize})".strip(), fname
+        return "file_nolink", None, f"{fname} ({fsize})".strip(), fname
+
+    # Photo
     photo_el = node.select_one("a.tgme_widget_message_photo_wrap")
     if photo_el:
         m = re.search(r"url\(['\"]?(.*?)['\"]?\)", photo_el.get("style", ""))
         if m and m.group(1).startswith("http"):
-            return "photo", m.group(1)
+            return "photo", m.group(1), "", "photo.jpg"
+
+    # Video
     vid_el = node.select_one("video[src]")
     if vid_el and vid_el["src"].startswith("http"):
-        return "video", vid_el["src"]
+        return "video", vid_el["src"], "", "video.mp4"
     if node.select_one(".tgme_widget_message_video_player"):
-        return "video_large", None
-    return None, None
+        return "video_large", None, "", ""
 
-def download_media(kind, url, tmp_dir, idx):
+    return None, None, "", ""
+
+def download_media(kind, url, fname, tmp_dir, idx):
     if not url:
         return None
     try:
         with requests.get(url, headers=HEADERS, stream=True, timeout=30) as r:
             r.raise_for_status()
             cl = r.headers.get("Content-Length")
-            if kind == "video" and cl and int(cl) > MAX_VIDEO_BYTES:
+            if cl and int(cl) > MAX_FILE_BYTES:
+                print(f"MEDIA_TOO_LARGE: {kind} ({cl} bytes)")
                 return None
-            ext = ".mp4" if kind == "video" else ".jpg"
-            path = Path(tmp_dir) / f"media_{idx}{ext}"
+            out_name = safe_filename(fname, f"media_{idx}.bin")
+            if kind == "photo" and "." not in out_name:
+                out_name += ".jpg"
+            if kind == "video" and "." not in out_name:
+                out_name += ".mp4"
+            path = Path(tmp_dir) / f"{idx}_{out_name}"
             size = 0
             with open(path, "wb") as f:
                 for chunk in r.iter_content(chunk_size=65536):
                     if not chunk:
                         continue
                     size += len(chunk)
-                    if kind == "video" and size > MAX_VIDEO_BYTES:
+                    if size > MAX_FILE_BYTES:
                         path.unlink(missing_ok=True)
+                        print(f"MEDIA_TOO_LARGE_STREAM: {kind}")
                         return None
                     f.write(chunk)
-            print(f"MEDIA_DL_OK: {kind} ({size} bytes)")
+            print(f"MEDIA_DL_OK: {kind} {out_name} ({size} bytes)")
             return str(path)
     except Exception as e:
         print(f"MEDIA_DL_ERR: {e}")
@@ -107,17 +134,20 @@ def fetch_new_messages(channel, last_id):
         msg_id = int(post.split("/")[-1])
         txt_el = node.select_one("div.tgme_widget_message_text")
         text = clean_text(txt_el) if txt_el else ""
-        kind, media_url = extract_media(node)
+        kind, media_url, meta, fname = extract_media(node)
         if not text and not kind:
             continue
         stamp = format_time(node)
+        extra = ""
         if kind == "video_large":
-            body = f"{text[:MAX_LEN]}\n[ویدیو - حجم بالا]" if text else "[ویدیو - حجم بالا]"
-        else:
-            body = text[:MAX_LEN]
+            extra = "[ویدیو - حجم بالا]"
+        elif kind == "file_nolink":
+            extra = f"[فایل: {meta} - در پیش‌نمایش وب تلگرام لینک دانلود نداشت]"
+        body_parts = [p for p in (text[:MAX_LEN], extra) if p]
+        body = "\n".join(body_parts)
         footer = f"— @{channel} | ساعت {stamp}"
         formatted = f"{body}\n\n{footer}" if body else footer
-        items.append((msg_id, {"text": formatted, "kind": kind, "url": media_url}))
+        items.append((msg_id, {"text": formatted, "kind": kind, "url": media_url, "fname": fname}))
     items.sort(key=lambda x: x[0])
     if last_id is None:
         return ([], items[-1][0]) if items else ([], None)
@@ -138,12 +168,26 @@ def wait_for_bale_ready(page, max_wait=20):
         page.wait_for_timeout(1000)
     return True
 
+def find_composer(page, timeout=15):
+    sel = 'textarea:not([aria-hidden="true"]), [contenteditable="true"]'
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        loc = page.locator(sel)
+        for i in range(loc.count() - 1, -1, -1):
+            el = loc.nth(i)
+            try:
+                if el.is_visible():
+                    return el
+            except Exception:
+                pass
+        page.wait_for_timeout(300)
+    raise RuntimeError("No visible message composer found")
+
 def clear_search_if_needed(page):
     try:
         search = page.locator('input[placeholder*="جست"], input[placeholder*="Search"], input[type="search"]').first
         if search.count() > 0 and search.is_visible():
-            val = search.input_value()
-            if val:
+            if search.input_value():
                 search.fill("")
                 page.wait_for_timeout(800)
     except Exception:
@@ -154,8 +198,7 @@ def open_bale_chat(page, target):
     clear_search_if_needed(page)
     for cand in (target, nt):
         loc = page.get_by_text(cand, exact=False)
-        cnt = loc.count()
-        for i in range(min(cnt, 5)):
+        for i in range(min(loc.count(), 5)):
             el = loc.nth(i)
             try:
                 if el.is_visible():
@@ -188,9 +231,8 @@ def submit_composer(page, box):
     page.keyboard.press("Enter")
     page.wait_for_timeout(1200)
     try:
-        # If Enter didn't send (e.g., inside media caption modal), click send button
-        still_has_text = box.is_visible() and len((box.inner_text() if box.get_attribute("contenteditable") else box.input_value()) or "") > 0
-        if still_has_text:
+        val = (box.inner_text() if box.get_attribute("contenteditable") else box.input_value()) or ""
+        if box.is_visible() and val.strip():
             btn = page.locator('button[type="submit"], button[aria-label*="ارسال"], button[aria-label*="Send"]').last
             if btn.count() > 0 and btn.is_visible():
                 btn.click()
@@ -201,16 +243,15 @@ def submit_composer(page, box):
 def send_one(page, msg, tmp_dir, idx):
     text = msg["text"]
     media_path = None
-    if msg["kind"] in ("photo", "video") and msg["url"]:
-        media_path = download_media(msg["kind"], msg["url"], tmp_dir, idx)
+    if msg["kind"] in ("photo", "video", "file") and msg["url"]:
+        media_path = download_media(msg["kind"], msg["url"], msg["fname"], tmp_dir, idx)
 
     if media_path:
         try:
             file_input = page.locator('input[type="file"]').first
             file_input.set_input_files(media_path)
-            page.wait_for_timeout(3500)
-            cap = page.locator('[contenteditable="true"], textarea').last
-            cap.wait_for(state="visible", timeout=10000)
+            page.wait_for_timeout(3000)
+            cap = find_composer(page, timeout=10)
             cap.click()
             cap.fill(text)
             submit_composer(page, cap)
@@ -218,9 +259,12 @@ def send_one(page, msg, tmp_dir, idx):
             return
         except Exception as e:
             print(f"MEDIA_UPLOAD_FALLBACK: {e}")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(500)
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(500)
 
-    box = page.locator('[contenteditable="true"], textarea').last
-    box.wait_for(state="visible", timeout=15000)
+    box = find_composer(page, timeout=15)
     box.click()
     box.fill(text)
     submit_composer(page, box)
