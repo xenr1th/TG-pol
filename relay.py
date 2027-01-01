@@ -55,13 +55,11 @@ def format_time(node):
     return dt.strftime("%H:%M (%Y/%m/%d)")
 
 def extract_media(node):
-    # Photo
     photo_el = node.select_one("a.tgme_widget_message_photo_wrap")
     if photo_el:
         m = re.search(r"url\(['\"]?(.*?)['\"]?\)", photo_el.get("style", ""))
         if m and m.group(1).startswith("http"):
             return "photo", m.group(1)
-    # Video
     vid_el = node.select_one("video[src]")
     if vid_el and vid_el["src"].startswith("http"):
         return "video", vid_el["src"]
@@ -126,8 +124,30 @@ def fetch_new_messages(channel, last_id):
     new_last = items[-1][0] if items else last_id
     return new_items, new_last
 
+def wait_for_bale_ready(page, max_wait=35):
+    for _ in range(max_wait):
+        if "/login" in page.url:
+            return False
+        body_len = len(page.inner_text("body") or "")
+        if body_len > 400:
+            page.wait_for_timeout(2000)
+            return True
+        page.wait_for_timeout(1000)
+    return True
+
+def clear_search(page):
+    try:
+        search = page.locator('input[placeholder*="جست"], input[placeholder*="Search"], input[type="search"]').first
+        if search.count() > 0 and search.is_visible():
+            search.fill("")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(500)
+    except Exception:
+        pass
+
 def open_bale_chat(page, target):
     nt = norm(target)
+    clear_search(page)
     for cand in (target, nt):
         item = page.get_by_text(cand, exact=False).first
         if item.count() > 0:
@@ -143,14 +163,14 @@ def open_bale_chat(page, target):
         try:
             search.click()
             search.fill(nt)
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(2500)
             item = page.get_by_text(nt, exact=False).last
             item.wait_for(state="visible", timeout=8000)
             item.click()
             page.wait_for_timeout(1500)
             return True
         except Exception:
-            pass
+            clear_search(page)
     return False
 
 def send_one(page, msg, tmp_dir, idx):
@@ -163,7 +183,7 @@ def send_one(page, msg, tmp_dir, idx):
         try:
             file_input = page.locator('input[type="file"]').first
             file_input.set_input_files(media_path)
-            page.wait_for_timeout(2500)
+            page.wait_for_timeout(3000)
             cap = page.locator('[contenteditable="true"], textarea').last
             cap.wait_for(state="visible", timeout=10000)
             cap.click()
@@ -185,6 +205,7 @@ def send_grouped_to_bale(grouped, session_json):
     from playwright.sync_api import sync_playwright
     Path("bale_session.json").write_text(session_json, encoding="utf-8")
     sent_total = 0
+    succeeded = set()
     failed = []
     with tempfile.TemporaryDirectory() as tmp_dir:
         with sync_playwright() as p:
@@ -192,10 +213,9 @@ def send_grouped_to_bale(grouped, session_json):
             ctx = b.new_context(storage_state="bale_session.json", viewport={"width": 1280, "height": 900})
             page = ctx.new_page()
             page.goto("https://web.bale.ai/", wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(10000)
+            ready = wait_for_bale_ready(page, 35)
             print("PAGE_URL:", page.url)
-
-            if "/login" in page.url:
+            if not ready or "/login" in page.url:
                 b.close()
                 raise RuntimeError("Bale session expired (redirected to /login)")
 
@@ -210,12 +230,14 @@ def send_grouped_to_bale(grouped, session_json):
                         idx += 1
                         send_one(page, msg, tmp_dir, idx)
                         sent_total += 1
+                    succeeded.add(target)
                     print(f"OK: {target} ({len(messages)} msg)")
                 except Exception as e:
                     print(f"ERR: {target} -> {e}")
                     failed.append(target)
             b.close()
     print(f"SUMMARY: sent={sent_total}, failed={failed}")
+    return succeeded
 
 def parse_channels(raw, default_target):
     pairs = []
@@ -241,21 +263,27 @@ def main():
 
     state = load_state()
     grouped = {}
+    pending_ids = {}
     changed = False
 
     for ch, target in pairs:
         if not target:
-            print(f"Skipping {ch}: no target chat", file=sys.stderr)
             continue
         msgs, new_last = fetch_new_messages(ch, state.get(ch))
-        if new_last is not None and new_last != state.get(ch):
-            state[ch] = new_last
-            changed = True
         if msgs:
             grouped.setdefault(target, []).extend(msgs)
+            pending_ids.setdefault(target, []).append((ch, new_last))
+        elif new_last is not None and new_last != state.get(ch):
+            state[ch] = new_last
+            changed = True
 
     if grouped:
-        send_grouped_to_bale(grouped, session_json)
+        succeeded = send_grouped_to_bale(grouped, session_json)
+        for target in succeeded:
+            for ch, new_last in pending_ids.get(target, []):
+                if new_last is not None and new_last != state.get(ch):
+                    state[ch] = new_last
+                    changed = True
     else:
         print("No new messages.")
 
